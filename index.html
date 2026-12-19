@@ -2372,7 +2372,7 @@
          ================================================================= */
       const FACE_DB = "totp_vault_face_db", FACE_STORE = "kv", FACE_REC = "unlock";
       const FACE_FAILS_KEY = "totp_vault_face_fails_v1";
-      const FACE_THRESHOLD = 0.45, FACE_SAMPLES = 5, FACE_MAX_FAILS = 5, FACE_VALID_DAYS = 30;
+      const FACE_THRESHOLD = 0.45, FACE_SAMPLES = 3, FACE_MAX_FAILS = 5, FACE_VALID_DAYS = 30;
       let faceApiPromise = null, faceStream = null, faceCancel = false;
       const $id = (x) => document.getElementById(x);
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -2452,41 +2452,43 @@
         $id("cameraFaceModal")?.classList.remove("open");
       }
 
-      // Detection loop: light detector+landmarks until "live" (blink OR head movement),
-// then the heavy descriptor net runs only for the few frames we keep.
+      // Fast path: camera opens while models load; light detector (160px) runs back-to-back
+      // with no idle sleeps; heavy descriptor net runs only on the frames we keep.
       async function captureFace(need) {
-        const api = await loadFaceApi();
         if (!navigator.mediaDevices?.getUserMedia) throw new Error("Camera is unavailable. Open the site over HTTPS.");
         faceCancel = false;
-        try {
-          faceStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
-        } catch { throw new Error("Camera permission was denied or no camera was found."); }
+        setCameraFaceStatus(faceApiPromise ? "Starting camera…" : "Loading face engine (first time only)…");
+        const camP = navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: { ideal: 480 }, height: { ideal: 360 }, frameRate: { ideal: 30 } }, audio: false })
+          .then((st) => { faceStream = st; if (faceCancel) stopCameraFace(); return st; });
+        let api;
+        try { [api] = await Promise.all([loadFaceApi(), camP]); }
+        catch (e) { stopCameraFace(); throw (e && /Permission|NotAllowed|NotFound/i.test(e.name + e.message) ? new Error("Camera permission was denied or no camera was found.") : e); }
+        if (faceCancel || !faceStream) throw new Error("cancelled");
         const video = $id("cameraFaceVideo");
         video.style.transform = "scaleX(-1)";
         video.srcObject = faceStream;
         await video.play();
-        const opts = new api.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.4 });
+        const opts = new api.TinyFaceDetectorOptions({ inputSize: 160, scoreThreshold: 0.4 });
         const t0 = Date.now(), out = [];
         let live = false, closed = false, earMax = 0, base = null;
-        setCameraFaceStatus("Starting… look at the camera.");
+        setCameraFaceStatus("Look at the camera.");
         try {
           while (!faceCancel) {
-            if (Date.now() - t0 > 40000) throw new Error("Timed out. Try again with your face well lit and centered.");
-            if (document.hidden || video.readyState < 2 || !video.videoWidth) { await sleep(200); continue; }
+            if (Date.now() - t0 > 30000) throw new Error("Timed out. Try again with your face well lit and centered.");
+            if (document.hidden || video.readyState < 2 || !video.videoWidth) { await sleep(100); continue; }
             if (!live) {
               const faces = await api.detectAllFaces(video, opts).withFaceLandmarks();
-              if (faces.length !== 1) { base = null; setCameraFaceStatus(faces.length ? "Only one face should be in frame." : "No face found. Face the camera in good light."); await sleep(80); continue; }
+              if (faces.length !== 1) { base = null; setCameraFaceStatus(faces.length ? "Only one face should be in frame." : "No face found. Face the camera in good light."); continue; }
               const f = faces[0], box = f.detection.box;
-              if (box.width < video.videoWidth * 0.15) { setCameraFaceStatus("Move a little closer."); await sleep(80); continue; }
-              // Adaptive blink (relative to this person's open-eye ratio) OR slight head movement.
+              if (box.width < video.videoWidth * 0.15) { setCameraFaceStatus("Move a little closer."); continue; }
               const ear = (eyeAspectRatio(f.landmarks.getLeftEye()) + eyeAspectRatio(f.landmarks.getRightEye())) / 2;
               earMax = Math.max(ear, earMax * 0.995);
-              if (ear < earMax * 0.78) closed = true;
+              if (ear < earMax * 0.8) closed = true;
               else if (closed && ear > earMax * 0.9) live = true;
               const cx = box.x + box.width / 2;
               if (!base) base = { cx, w: box.width, t: Date.now() };
-              else if (Date.now() - base.t > 600 && Math.abs(cx - base.cx) > base.w * 0.12) live = true;
-              setCameraFaceStatus(live ? "Got it. Hold still…" : "Face found. Blink or turn your head slightly.");
+              else if (Date.now() - base.t > 250 && Math.abs(cx - base.cx) > base.w * 0.08) live = true;
+              setCameraFaceStatus(live ? "Got it…" : "Face found. Blink or tilt your head slightly.");
             } else {
               const r = await api.detectSingleFace(video, opts).withFaceLandmarks().withFaceDescriptor();
               if (r) {
@@ -2496,11 +2498,24 @@
                 setCameraFaceStatus(need > 1 ? `Capturing ${out.length}/${need}…` : "Matching…");
               }
               if (out.length >= need) return out;
-              await sleep(need > 1 ? 120 : 30);
             }
           }
           throw new Error("cancelled");
         } finally { stopCameraFace(); }
+      }
+
+      // Background preload + GPU warm-up so the first real scan has no compile/download delay.
+      let facePreloaded = false;
+      function preloadFace() {
+        if (facePreloaded) return; facePreloaded = true;
+        loadFaceApi().then((api) => {
+          const c = document.createElement("canvas"); c.width = c.height = 160;
+          return Promise.allSettled([
+            api.nets.tinyFaceDetector.locateFaces ? api.detectAllFaces(c, new api.TinyFaceDetectorOptions({ inputSize: 160 })) : null,
+            api.nets.faceLandmark68Net.detectLandmarks(c),
+            api.nets.faceRecognitionNet.computeFaceDescriptor(c)
+          ]);
+        }).catch(() => { facePreloaded = false; });
       }
 
       const faceDistance = (a, b) => Math.hypot(...a.map((v, i) => v - b[i]));
@@ -2555,10 +2570,23 @@
         } finally { closeCameraFaceModal(); }
       }
 
-      async function refreshFaceButton() {
+      let faceAutoTried = false;
+      async function refreshFaceButton(auto = false) {
         const b = $id("loginFaceBtn"), d = $id("loginOrDivider");
         if (b) b.style.display = "flex";
         if (d) d.style.display = "block";
+        let enrolled = false;
+        try { enrolled = Boolean(getStoredVault() && await faceRecGet()); } catch { /* no IndexedDB */ }
+        if (!enrolled) return;
+        (window.requestIdleCallback || setTimeout)(preloadFace, 50);
+        // Auto-start on page load only if camera permission was already granted (no surprise prompt).
+        if (auto && !faceAutoTried) {
+          faceAutoTried = true;
+          try {
+            const perm = await navigator.permissions.query({ name: "camera" });
+            if (perm.state === "granted") b.click();
+          } catch { /* permissions API unsupported: wait for tap */ }
+        }
       }
 
 
@@ -2654,6 +2682,7 @@
       });
 
       $id("enrollCameraFaceBtn")?.addEventListener("click", async () => {
+        preloadFace();
         try { await enrollFace(); } catch (err) { if (err.message !== "cancelled") showToast(err.message || "Face setup failed.", "error"); }
       });
       $id("removeCameraFaceBtn")?.addEventListener("click", async () => {
@@ -3127,7 +3156,7 @@
 
       if (getStoredVault()) {
         showScreen("login");
-        refreshFaceButton();
+        refreshFaceButton(true);
       } else {
         showScreen("setup");
       }
