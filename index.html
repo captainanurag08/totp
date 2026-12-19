@@ -2452,39 +2452,51 @@
         $id("cameraFaceModal")?.classList.remove("open");
       }
 
-      // Cheap loop: detector + landmarks only. The heavy descriptor net runs
-      // only after a blink is confirmed. Sequential (no overlap), pauses when hidden.
+      // Detection loop: light detector+landmarks until "live" (blink OR head movement),
+// then the heavy descriptor net runs only for the few frames we keep.
       async function captureFace(need) {
         const api = await loadFaceApi();
         if (!navigator.mediaDevices?.getUserMedia) throw new Error("Camera is unavailable. Open the site over HTTPS.");
         faceCancel = false;
-        faceStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: { ideal: 480 }, height: { ideal: 360 } }, audio: false });
+        try {
+          faceStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+        } catch { throw new Error("Camera permission was denied or no camera was found."); }
         const video = $id("cameraFaceVideo");
+        video.style.transform = "scaleX(-1)";
         video.srcObject = faceStream;
         await video.play();
-        const opts = new api.TinyFaceDetectorOptions({ inputSize: 192, scoreThreshold: 0.5 });
+        const opts = new api.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.4 });
         const t0 = Date.now(), out = [];
-        let closed = false, blinked = false;
-        setCameraFaceStatus("Look at the camera, then blink once.");
+        let live = false, closed = false, earMax = 0, base = null;
+        setCameraFaceStatus("Starting… look at the camera.");
         try {
           while (!faceCancel) {
-            if (Date.now() - t0 > 30000) throw new Error("Timed out. Try again in better light.");
-            if (document.hidden || video.readyState < 2) { await sleep(250); continue; }
-            if (!blinked) {
+            if (Date.now() - t0 > 40000) throw new Error("Timed out. Try again with your face well lit and centered.");
+            if (document.hidden || video.readyState < 2 || !video.videoWidth) { await sleep(200); continue; }
+            if (!live) {
               const faces = await api.detectAllFaces(video, opts).withFaceLandmarks();
-              if (faces.length !== 1) { setCameraFaceStatus(faces.length ? "Only one face should be in frame." : "No face found. Move closer and face the camera."); await sleep(120); continue; }
-              const f = faces[0];
-              if (f.detection.box.width < video.videoWidth * 0.22) { setCameraFaceStatus("Move a little closer."); await sleep(120); continue; }
+              if (faces.length !== 1) { base = null; setCameraFaceStatus(faces.length ? "Only one face should be in frame." : "No face found. Face the camera in good light."); await sleep(80); continue; }
+              const f = faces[0], box = f.detection.box;
+              if (box.width < video.videoWidth * 0.15) { setCameraFaceStatus("Move a little closer."); await sleep(80); continue; }
+              // Adaptive blink (relative to this person's open-eye ratio) OR slight head movement.
               const ear = (eyeAspectRatio(f.landmarks.getLeftEye()) + eyeAspectRatio(f.landmarks.getRightEye())) / 2;
-              if (ear < 0.19) closed = true;
-              if (closed && ear > 0.23) { blinked = true; setCameraFaceStatus("Blink detected. Hold still…"); }
-              else setCameraFaceStatus("Face found. Please blink once.");
-              await sleep(60);
+              earMax = Math.max(ear, earMax * 0.995);
+              if (ear < earMax * 0.78) closed = true;
+              else if (closed && ear > earMax * 0.9) live = true;
+              const cx = box.x + box.width / 2;
+              if (!base) base = { cx, w: box.width, t: Date.now() };
+              else if (Date.now() - base.t > 600 && Math.abs(cx - base.cx) > base.w * 0.12) live = true;
+              setCameraFaceStatus(live ? "Got it. Hold still…" : "Face found. Blink or turn your head slightly.");
             } else {
               const r = await api.detectSingleFace(video, opts).withFaceLandmarks().withFaceDescriptor();
-              if (r) { out.push(Array.from(r.descriptor)); setCameraFaceStatus(need > 1 ? `Capturing ${out.length}/${need}…` : "Matching…"); }
+              if (r) {
+                const d = Array.from(r.descriptor);
+                if (out.length && faceDistance(d, out[0]) > 0.4) { setCameraFaceStatus("Keep the same face in frame."); out.length = 0; }
+                else out.push(d);
+                setCameraFaceStatus(need > 1 ? `Capturing ${out.length}/${need}…` : "Matching…");
+              }
               if (out.length >= need) return out;
-              await sleep(need > 1 ? 150 : 60);
+              await sleep(need > 1 ? 120 : 30);
             }
           }
           throw new Error("cancelled");
@@ -2545,11 +2557,8 @@
 
       async function refreshFaceButton() {
         const b = $id("loginFaceBtn"), d = $id("loginOrDivider");
-        if (!b) return;
-        let ok = false;
-        try { ok = Boolean(getStoredVault() && await faceRecGet()); } catch { /* IndexedDB unavailable */ }
-        b.style.display = ok ? "flex" : "none";
-        if (d) d.style.display = ok ? "block" : "none";
+        if (b) b.style.display = "flex";
+        if (d) d.style.display = "block";
       }
 
 
@@ -2592,7 +2601,8 @@
           showScreen("app");
           renderVaultStructure();
           resetAutoLockTimer();
-          showToast("Encrypted vault created. Register biometrics in Settings if supported.", "success");
+          showToast("Encrypted vault created.", "success");
+          if (confirm("Enable Login with Face on this device now?")) enrollFace().catch((err) => { if (err.message !== "cancelled") showToast(err.message || "Face setup failed.", "error"); });
         } catch (err) {
           error.textContent = err.message || "Could not create the encrypted vault.";
         } finally {
